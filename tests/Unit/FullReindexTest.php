@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace HiraleAsyncIndex\Tests\Unit;
 
 use Hirale\Queue\Bus;
+use HiraleAsyncIndex\Tests\Support\FakeDriverException;
 use HiraleAsyncIndex\Tests\Support\FakeResource;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -312,6 +313,146 @@ class FullReindexTest extends TestCase
         self::assertSame('catalogsearch_fulltext', \Mage::$events[0]['data']['indexer_code']);
     }
 
+    public function testSchedulingLocksTheProcessRowBeforeItLooksForAnActiveRun(): void
+    {
+        $resource = self::scheduleFor(new \Mage_Index_Model_Indexer_Abstract());
+
+        $statements = $resource->connection->statements;
+        self::assertSame(
+            ['sql' => 'SELECT process_id FROM index_process WHERE process_id = 7 FOR UPDATE', 'transaction_depth' => 1],
+            $statements[0],
+        );
+        self::assertStringContainsString('FROM hirale_asyncindex_full_run WHERE process_id = 7', $statements[1]['sql']);
+        // A locking read of the run table takes a gap lock when it finds nothing.
+        self::assertStringNotContainsString('FOR UPDATE', $statements[1]['sql']);
+        self::assertSame(1, $statements[1]['transaction_depth']);
+        self::assertSame('INSERT INTO hirale_asyncindex_full_run', end($statements)['sql']);
+        self::assertSame(0, $resource->connection->transactionDepth);
+    }
+
+    public function testSchedulingAProcessWithAnActiveRunReturnsThatRun(): void
+    {
+        [$resource, $process] = self::schedulingSetup();
+        $resource->connection->fetchAllResponses = [[['run_id' => 77, 'status' => 'queued']]];
+
+        self::assertSame(77, (new \Hirale_AsyncIndex_Model_FullReindex())->scheduleProcess($process, 'test'));
+        self::assertSame([], $resource->connection->inserts);
+        self::assertSame([], $process->statusChanges);
+        self::assertSame([], Bus::$dispatches);
+        self::assertSame(0, $resource->connection->transactionDepth);
+    }
+
+    /**
+     * @return iterable<string, array{\Throwable}>
+     */
+    public static function deadlocks(): iterable
+    {
+        yield 'OpenMage, MySQL' => [self::openMageException('40001', 1213, 'Deadlock found when trying to get lock')];
+        yield 'Maho, MySQL' => [new \Doctrine\DBAL\Exception\DeadlockException('Deadlock found when trying to get lock', 1213)];
+        yield 'Maho, PostgreSQL deadlock' => [new FakeDriverException('40P01', 'deadlock detected', 7)];
+        yield 'serialization failure, SQLSTATE 40001' => [self::openMageException('40001', 7, 'could not serialize access')];
+    }
+
+    #[DataProvider('deadlocks')]
+    public function testADeadlockIsRetriedAndReturnsTheRunTheOtherSchedulerCreated(\Throwable $deadlock): void
+    {
+        [$resource, $process] = self::schedulingSetup();
+        $resource->connection->insertExceptions = [$deadlock];
+        $resource->connection->fetchAllResponses = [
+            [],
+            [['run_id' => 77, 'status' => 'queued']],
+        ];
+
+        self::assertSame(77, (new \Hirale_AsyncIndex_Model_FullReindex())->scheduleProcess($process, 'test'));
+        self::assertSame(2, $resource->connection->beginCount);
+        self::assertSame(0, $resource->connection->transactionDepth);
+        self::assertSame([], $resource->connection->inserts);
+        self::assertSame([], $process->statusChanges);
+        self::assertSame([], Bus::$dispatches);
+
+        $lockReads = array_filter(
+            array_column($resource->connection->statements, 'sql'),
+            static fn(string $sql): bool => str_starts_with($sql, 'SELECT process_id FROM index_process'),
+        );
+        self::assertCount(2, $lockReads);
+    }
+
+    public function testARetryThatFindsNoRunInsertsOne(): void
+    {
+        [$resource, $process] = self::schedulingSetup();
+        $resource->connection->insertExceptions = [self::openMageException('40001', 1213, 'Deadlock found')];
+        $resource->connection->insertId = 12;
+
+        self::assertSame(12, (new \Hirale_AsyncIndex_Model_FullReindex())->scheduleProcess($process, 'test'));
+        self::assertCount(1, $resource->connection->inserts);
+        self::assertSame([\Mage_Index_Model_Process::STATUS_REQUIRE_REINDEX], $process->statusChanges);
+        self::assertCount(1, Bus::$dispatches);
+    }
+
+    /**
+     * @return iterable<string, array{\Throwable}>
+     */
+    public static function otherFailures(): iterable
+    {
+        yield 'duplicate key' => [self::openMageException('23000', 1062, 'Duplicate entry')];
+        yield 'lock wait timeout' => [self::openMageException('HY000', 1205, 'Lock wait timeout exceeded')];
+        yield 'not a database error' => [new \RuntimeException('Queue is down')];
+    }
+
+    #[DataProvider('otherFailures')]
+    public function testAnotherFailureIsRolledBackAndRethrownWithoutARetry(\Throwable $failure): void
+    {
+        [$resource, $process] = self::schedulingSetup();
+        $resource->connection->insertExceptions = [$failure];
+
+        try {
+            (new \Hirale_AsyncIndex_Model_FullReindex())->scheduleProcess($process, 'test');
+            self::fail('The failure was swallowed.');
+        } catch (\Throwable $e) {
+            self::assertSame($failure, $e);
+        }
+
+        self::assertSame(1, $resource->connection->beginCount);
+        self::assertSame(0, $resource->connection->transactionDepth);
+        self::assertSame([], Bus::$dispatches);
+    }
+
+    public function testRetriesStopAfterThreeAttempts(): void
+    {
+        [$resource, $process] = self::schedulingSetup();
+        $deadlock = self::openMageException('40001', 1213, 'Deadlock found');
+        $resource->connection->insertExceptions = array_fill(0, 5, $deadlock);
+
+        try {
+            (new \Hirale_AsyncIndex_Model_FullReindex())->scheduleProcess($process, 'test');
+            self::fail('The deadlock was swallowed.');
+        } catch (\Throwable $e) {
+            self::assertSame($deadlock, $e);
+        }
+
+        self::assertSame(3, $resource->connection->beginCount);
+        self::assertSame(0, $resource->connection->transactionDepth);
+        self::assertSame([], $resource->connection->inserts);
+    }
+
+    public function testADeadlockInsideTheCallersTransactionIsNotRetried(): void
+    {
+        // The server rolled back the caller's work too; a retry would commit half of it.
+        [$resource, $process] = self::schedulingSetup();
+        $resource->connection->transactionDepth = 1;
+        $deadlock = self::openMageException('40001', 1213, 'Deadlock found');
+        $resource->connection->insertExceptions = [$deadlock];
+
+        try {
+            (new \Hirale_AsyncIndex_Model_FullReindex())->scheduleProcess($process, 'test');
+            self::fail('The deadlock was swallowed.');
+        } catch (\Throwable $e) {
+            self::assertSame($deadlock, $e);
+        }
+
+        self::assertSame(1, $resource->connection->beginCount);
+    }
+
     private static function scheduleFor(\Mage_Index_Model_Indexer_Abstract $indexer): FakeResource
     {
         \Mage::$config = ['hirale_asyncindex/settings/enabled' => '1'];
@@ -328,6 +469,31 @@ class FullReindexTest extends TestCase
         self::assertCount(1, $resource->connection->inserts);
 
         return $resource;
+    }
+
+    /**
+     * @return array{FakeResource, \Mage_Index_Model_Process}
+     */
+    private static function schedulingSetup(): array
+    {
+        \Mage::$config = ['hirale_asyncindex/settings/enabled' => '1'];
+
+        $resource = new FakeResource();
+        \Mage::$singletons['core/resource'] = $resource;
+
+        return [$resource, new \Mage_Index_Model_Process(id: 7, indexerCode: 'catalog_url')];
+    }
+
+    /**
+     * What OpenMage throws: a Zend_Db_Statement_Exception whose code is the
+     * SQLSTATE cast to int, around the PDOException that carries errorInfo.
+     */
+    private static function openMageException(string $sqlState, int $errorNumber, string $message): \Exception
+    {
+        $pdo = new \PDOException(sprintf('SQLSTATE[%s]: %d %s', $sqlState, $errorNumber, $message));
+        $pdo->errorInfo = [$sqlState, $errorNumber, $message];
+
+        return new \Exception($pdo->getMessage(), (int) $sqlState, $pdo);
     }
 
     private static function indexerWithResource(object $resource): \Mage_Index_Model_Indexer_Abstract

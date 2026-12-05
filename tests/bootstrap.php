@@ -528,6 +528,7 @@ if (!class_exists('Mage_Core_Model_Lock')) {
 require_once __DIR__ . '/Support/QueueBusStub.php';
 require_once __DIR__ . '/Support/MahoQueueStub.php';
 require_once __DIR__ . '/Support/Stubs.php';
+require_once __DIR__ . '/Support/DbalDeadlockStub.php';
 require_once __DIR__ . '/../app/code/community/Hirale/AsyncIndex/Helper/Data.php';
 require_once __DIR__ . '/../app/code/community/Hirale/AsyncIndex/Message/DrainEventsMessage.php';
 require_once __DIR__ . '/../app/code/community/Hirale/AsyncIndex/Message/FullReindexBatchMessage.php';
