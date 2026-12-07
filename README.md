@@ -33,6 +33,15 @@ has `hirale/queue` installed.
 >   (`system/queue/*` on Maho, the Hirale Queue section on OpenMage). Values
 >   already saved under those paths are ignored; nothing needs to be migrated.
 
+> **2.3.0** runs on Maho core that has native return types on
+> `Mage_Index_Model_Indexer::indexEvents()` and
+> `Mage_Index_Model_Process::reindexEverything()`, and that creates the
+> `Varien_*` class aliases only when `MAHO_ENABLE_VARIEN_ALIASES=1` (Maho
+> `main` since core commit `b09932b6b`). On that core, 2.2.0 and earlier fail:
+> the index rewrites do not load, and a fresh install stops in the setup
+> script. 2.3.0 also stops the parallel lanes of `index:reindex:all` from
+> deadlocking (MySQL error 1213) when they schedule full reindex runs.
+
 ## Install
 
 **Maho** (with core `Maho_Queue`):
