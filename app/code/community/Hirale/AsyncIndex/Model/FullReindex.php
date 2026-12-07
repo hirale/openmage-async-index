@@ -38,6 +38,10 @@ class Hirale_AsyncIndex_Model_FullReindex
      */
     private const ENTITY_REINDEX_METHODS = ['reindexProductIds', 'reindexEntities', 'reindexProducts'];
 
+    private const SCHEDULE_ATTEMPTS = 3;
+    private const DEADLOCK_SQLSTATES = ['40001', '40P01'];
+    private const MYSQL_DEADLOCK_ERROR = 1213;
+
     /**
      * @return list<int>
      */
@@ -94,43 +98,27 @@ class Hirale_AsyncIndex_Model_FullReindex
         }
 
         $connection = $this->_connection();
-        $connection->beginTransaction();
-        try {
-            $activeRun = $this->_loadActiveRunForUpdate($processId);
-            if ($activeRun !== null) {
-                $connection->commit();
-                return (int) $activeRun['run_id'];
+        // A deadlock also rolls back the caller's transaction, so only an outermost transaction may retry.
+        $attempts = (int) $connection->getTransactionLevel() === 0 ? self::SCHEDULE_ATTEMPTS : 1;
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                $run = $this->_insertRunUnlessActive($process, $processId, $reason);
+                break;
+            } catch (Throwable $e) {
+                if ($attempt >= $attempts || !$this->_isDeadlock($e)) {
+                    throw $e;
+                }
             }
+        }
 
-            $mode = $this->_isProductBatchProcess($process) ? self::MODE_PRODUCT : self::MODE_GLOBAL;
-            $now = $this->_now();
-            $connection->insert($this->_runTable(), [
-                'process_id' => $processId,
-                'indexer_code' => (string) $process->getIndexerCode(),
-                'mode' => $mode,
-                'status' => self::STATUS_QUEUED,
-                'cursor_value' => 0,
-                'total' => $mode === self::MODE_PRODUCT ? $this->_getProductCount() : 1,
-                'processed' => 0,
-                'event_waterline' => $this->_getEventWaterline($processId),
-                'reason' => $reason,
-                'last_error' => null,
-                'created_at' => $now,
-                'updated_at' => $now,
-                'started_at' => null,
-                'finished_at' => null,
-            ]);
-            $runId = (int) $connection->lastInsertId($this->_runTable(), 'run_id');
-            $connection->commit();
-        } catch (Throwable $e) {
-            $connection->rollBack();
-            throw $e;
+        if (!$run['created']) {
+            return $run['run_id'];
         }
 
         $process->changeStatus(Mage_Index_Model_Process::STATUS_REQUIRE_REINDEX);
-        $this->enqueueRun($runId);
+        $this->enqueueRun($run['run_id']);
 
-        return $runId;
+        return $run['run_id'];
     }
 
     public function enqueueNextActiveRun(): bool
@@ -642,22 +630,83 @@ class Hirale_AsyncIndex_Model_FullReindex
     }
 
     /**
-     * Must be called inside a transaction; takes a gap lock on the
-     * (process_id, status) range so concurrent schedulers serialize.
-     *
-     * @return array<string, mixed>|null
+     * @return array{run_id:int, created:bool}
      */
-    private function _loadActiveRunForUpdate(int $processId): ?array
+    private function _insertRunUnlessActive(Mage_Index_Model_Process $process, int $processId, string $reason): array
     {
-        $row = $this->_connection()->fetchRow(sprintf(
-            'SELECT * FROM %s WHERE process_id = %d AND status IN (%s, %s) ORDER BY run_id ASC LIMIT 1 FOR UPDATE',
-            $this->_runTable(),
-            $processId,
-            $this->_connection()->quote(self::STATUS_QUEUED),
-            $this->_connection()->quote(self::STATUS_RUNNING),
-        ));
+        $connection = $this->_connection();
+        $connection->beginTransaction();
+        try {
+            // Lock the process row, not the run table: a locking read that finds no run takes a gap lock, and two gap locks deadlock the inserts.
+            $this->_lockProcessRow($processId);
+            $activeRun = $this->_loadActiveRun($processId);
+            if ($activeRun !== null) {
+                $connection->commit();
+                return ['run_id' => (int) $activeRun['run_id'], 'created' => false];
+            }
 
-        return is_array($row) ? $row : null;
+            $mode = $this->_isProductBatchProcess($process) ? self::MODE_PRODUCT : self::MODE_GLOBAL;
+            $now = $this->_now();
+            $connection->insert($this->_runTable(), [
+                'process_id' => $processId,
+                'indexer_code' => (string) $process->getIndexerCode(),
+                'mode' => $mode,
+                'status' => self::STATUS_QUEUED,
+                'cursor_value' => 0,
+                'total' => $mode === self::MODE_PRODUCT ? $this->_getProductCount() : 1,
+                'processed' => 0,
+                'event_waterline' => $this->_getEventWaterline($processId),
+                'reason' => $reason,
+                'last_error' => null,
+                'created_at' => $now,
+                'updated_at' => $now,
+                'started_at' => null,
+                'finished_at' => null,
+            ]);
+            $runId = (int) $connection->lastInsertId($this->_runTable(), 'run_id');
+            $connection->commit();
+        } catch (Throwable $e) {
+            $connection->rollBack();
+            throw $e;
+        }
+
+        return ['run_id' => $runId, 'created' => true];
+    }
+
+    private function _lockProcessRow(int $processId): void
+    {
+        $connection = $this->_connection();
+        $connection->fetchOne($connection->forUpdate(sprintf(
+            'SELECT process_id FROM %s WHERE process_id = %d',
+            $this->_processTable(),
+            $processId,
+        )));
+    }
+
+    // Maho throws Doctrine's DeadlockException, OpenMage a Zend exception around the PDOException; neither is a dependency.
+    private function _isDeadlock(Throwable $e): bool
+    {
+        for ($current = $e; $current !== null; $current = $current->getPrevious()) {
+            if (is_a($current, 'Doctrine\DBAL\Exception\DeadlockException')) {
+                return true;
+            }
+
+            if ($current instanceof PDOException) {
+                $sqlState = (string) ($current->errorInfo[0] ?? $current->getCode());
+                $errorNumber = (int) ($current->errorInfo[1] ?? 0);
+            } elseif (method_exists($current, 'getSQLState')) {
+                $sqlState = (string) $current->getSQLState();
+                $errorNumber = (int) $current->getCode();
+            } else {
+                continue;
+            }
+
+            if (in_array($sqlState, self::DEADLOCK_SQLSTATES, true) || $errorNumber === self::MYSQL_DEADLOCK_ERROR) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
@@ -692,6 +741,11 @@ class Hirale_AsyncIndex_Model_FullReindex
     private function _runTable(): string
     {
         return Mage::getSingleton('core/resource')->getTableName('hirale_asyncindex/full_run');
+    }
+
+    private function _processTable(): string
+    {
+        return Mage::getSingleton('core/resource')->getTableName('index/process');
     }
 
     private function _processEventTable(): string

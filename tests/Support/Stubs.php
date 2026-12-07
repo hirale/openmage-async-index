@@ -69,6 +69,13 @@ class FakeConnection
     public int $deleteResult = 1;
     public int $insertId = 0;
     public int $transactionDepth = 0;
+    public int $beginCount = 0;
+
+    /** @var list<array{sql:string,transaction_depth:int}> every read and insert, in order */
+    public array $statements = [];
+
+    /** @var list<Throwable|null> thrown by the next insert() calls, one each; null lets one through */
+    public array $insertExceptions = [];
 
     /**
      * @param array<string, mixed> $values
@@ -85,6 +92,11 @@ class FakeConnection
      */
     public function insert(string $table, array $values): int
     {
+        $this->_record('INSERT INTO ' . $table);
+        $exception = array_shift($this->insertExceptions);
+        if ($exception !== null) {
+            throw $exception;
+        }
         $this->inserts[] = ['table' => $table, 'values' => $values];
         return 1;
     }
@@ -119,6 +131,7 @@ class FakeConnection
     public function fetchAll(string $sql): array
     {
         $this->lastFetchAllSql = $sql;
+        $this->_record($sql);
         $next = array_shift($this->fetchAllResponses);
         return $next !== null ? $next : [];
     }
@@ -129,6 +142,7 @@ class FakeConnection
     public function fetchRow(string $sql)
     {
         $this->lastFetchRowSql = $sql;
+        $this->_record($sql);
         $next = array_shift($this->fetchAllResponses);
         if ($next !== null && isset($next[0]) && is_array($next[0])) {
             return $next[0];
@@ -141,6 +155,7 @@ class FakeConnection
     public function fetchOne(string $sql): int
     {
         $this->lastFetchOneSql = $sql;
+        $this->_record($sql);
         return $this->fetchOneResult;
     }
 
@@ -150,6 +165,7 @@ class FakeConnection
     public function fetchCol(string $sql): array
     {
         $this->lastFetchColSql = $sql;
+        $this->_record($sql);
         if ($this->fetchColResponses !== []) {
             return array_shift($this->fetchColResponses);
         }
@@ -171,8 +187,19 @@ class FakeConnection
         return "'" . str_replace("'", "''", (string) $value) . "'";
     }
 
+    public function forUpdate(string $sql): string
+    {
+        return $sql . ' FOR UPDATE';
+    }
+
+    public function getTransactionLevel(): int
+    {
+        return $this->transactionDepth;
+    }
+
     public function beginTransaction(): void
     {
+        $this->beginCount++;
         $this->transactionDepth++;
     }
 
@@ -193,5 +220,27 @@ class FakeConnection
     public function lastInsertId(string $table, string $col): int
     {
         return $this->insertId;
+    }
+
+    private function _record(string $sql): void
+    {
+        $this->statements[] = ['sql' => $sql, 'transaction_depth' => $this->transactionDepth];
+    }
+}
+
+/**
+ * Shape of a Doctrine DBAL driver exception, which Maho throws: the SQLSTATE
+ * comes from getSQLState(), not from getCode().
+ */
+class FakeDriverException extends RuntimeException
+{
+    public function __construct(private string $sqlState, string $message = '', int $code = 0)
+    {
+        parent::__construct($message, $code);
+    }
+
+    public function getSQLState(): string
+    {
+        return $this->sqlState;
     }
 }
