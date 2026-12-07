@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 class Hirale_AsyncIndex_Model_Process extends Mage_Index_Model_Process
 {
-    public function reindexEverything()
+    public function reindexEverything(): static
     {
         $helper = $this->_getAsyncIndexHelper();
         if (!$helper->shouldRunAsync() || !$helper->getFlag('auto_reindex_required')) {

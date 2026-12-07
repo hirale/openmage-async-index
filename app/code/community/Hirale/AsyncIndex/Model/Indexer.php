@@ -25,7 +25,7 @@ class Hirale_AsyncIndex_Model_Indexer extends Mage_Index_Model_Indexer
         return $this;
     }
 
-    public function indexEvents($entity = null, $type = null)
+    public function indexEvents($entity = null, $type = null): static
     {
         $helper = $this->_getAsyncIndexHelper();
         if (!$helper->shouldRunAsync()) {
