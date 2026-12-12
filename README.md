@@ -156,7 +156,7 @@ full-reindex batch:
 
 ```php
 #[\Maho\Config\Observer('hirale_asyncindex_reindex_after')]   // Maho
-public function purgeReindexed(Varien_Event_Observer $observer): void
+public function purgeReindexed(\Maho\Event\Observer $observer): void
 {
     $event = $observer->getEvent();
     if ($event->getFull()) {
@@ -171,7 +171,8 @@ public function purgeReindexed(Varien_Event_Observer $observer): void
 }
 ```
 
-On OpenMage, bind it in `config.xml` under
+On OpenMage the parameter type is `Varien_Event_Observer`, and you bind it in
+`config.xml` under
 `<global><events><hirale_asyncindex_reindex_after>` instead. The payload is the
 same on both:
 
